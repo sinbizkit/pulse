@@ -1,0 +1,11 @@
+# Everything not needed for `go build` stays out of the build context.
+.git
+.gitignore
+.dockerignore
+docker-compose.yml
+Dockerfile
+AGENTS.md
+README.md
+pulse
+*.test
+*.out

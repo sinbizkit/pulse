@@ -7,12 +7,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
 	tele "gopkg.in/telebot.v3"
 
-	"pulse/pinger"
+	"pulse/portcheck"
+	"pulse/probe"
 	"pulse/status"
 )
 
@@ -21,13 +23,15 @@ type Notifier struct {
 	bot     *tele.Bot
 	userIDs []int64
 	allowed map[int64]bool
-	targets []pinger.Target
+	targets []probe.Target
 	reg     *status.Registry
-	events  <-chan pinger.Event
+	events  <-chan probe.Event
+	loc     *time.Location
 }
 
-// New creates the Telegram bot and verifies the token.
-func New(token string, userIDs []int64, targets []pinger.Target, reg *status.Registry, events <-chan pinger.Event) (*Notifier, error) {
+// New creates the Telegram bot and verifies the token. Timestamps in
+// the messages are rendered in loc; a nil loc means time.Local.
+func New(token string, userIDs []int64, targets []probe.Target, reg *status.Registry, events <-chan probe.Event, loc *time.Location) (*Notifier, error) {
 	b, err := tele.NewBot(tele.Settings{
 		Token:   token,
 		Poller:  &tele.LongPoller{Timeout: 10 * time.Second},
@@ -40,6 +44,9 @@ func New(token string, userIDs []int64, targets []pinger.Target, reg *status.Reg
 	for _, id := range userIDs {
 		allowed[id] = true
 	}
+	if loc == nil {
+		loc = time.Local
+	}
 	return &Notifier{
 		bot:     b,
 		userIDs: userIDs,
@@ -47,6 +54,7 @@ func New(token string, userIDs []int64, targets []pinger.Target, reg *status.Reg
 		targets: targets,
 		reg:     reg,
 		events:  events,
+		loc:     loc,
 	}, nil
 }
 
@@ -81,7 +89,7 @@ func (n *Notifier) Run(ctx context.Context) error {
 		slog.Warn("failed to set bot command list", "err", err)
 	}
 
-	n.broadcast(ctx, startupMessage(n.targets))
+	n.broadcast(ctx, startupMessage(n.targets, portcheck.Port))
 	go n.consumeEvents(ctx)
 
 	// Long-poll receiver; telebot v3 Start() blocks until Stop() and
@@ -96,15 +104,7 @@ func (n *Notifier) Run(ctx context.Context) error {
 	return nil
 }
 
-// sendFarewell broadcasts the goodbye message with its own short-lived
-// context, because the shutdown context is already cancelled.
-func (n *Notifier) sendFarewell() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	n.broadcast(ctx, "🏁 Pulse stopped.")
-}
-
-// consumeEvents forwards pinger state changes to the whitelisted users.
+// consumeEvents forwards probe state changes to the whitelisted users.
 func (n *Notifier) consumeEvents(ctx context.Context) {
 	for {
 		select {
@@ -116,9 +116,23 @@ func (n *Notifier) consumeEvents(ctx context.Context) {
 	}
 }
 
+// sendFarewell broadcasts the goodbye message with its own short-lived
+// context, because the shutdown context is already cancelled.
+func (n *Notifier) sendFarewell() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	n.broadcast(ctx, "🏁 Pulse stopped.")
+}
+
 // handleStatus replies with the current status of every target.
 func (n *Notifier) handleStatus(c tele.Context) error {
-	return c.Reply(statusMessage(n.targets, n.reg.Snapshot()))
+	return c.Reply(n.statusMessage())
+}
+
+// at renders t in the configured time zone as date and time; the zone
+// governs the wall clock but is not shown.
+func (n *Notifier) at(t time.Time) string {
+	return t.In(n.loc).Format("2006-01-02 15:04:05")
 }
 
 // broadcast sends text to every whitelisted user, best-effort.
@@ -135,42 +149,89 @@ func (n *Notifier) broadcast(ctx context.Context, text string) {
 	}
 }
 
-func startupMessage(targets []pinger.Target) string {
+func startupMessage(targets []probe.Target, port int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "🟢 Pulse started, monitoring %d server(s):", len(targets))
+	fmt.Fprintf(&b, "🟢 Pulse started, monitoring %d server(s) with ICMP ping and TCP %d checks:", len(targets), port)
 	for _, t := range targets {
 		fmt.Fprintf(&b, "\n• %s (%s)", t.Alias, t.Host)
 	}
 	return b.String()
 }
 
-func eventMessage(ev pinger.Event) string {
+func eventMessage(ev probe.Event) string {
+	what := fmt.Sprintf("%s (%s)", ev.Alias, ev.Host)
+	if ev.Port != 0 {
+		what = fmt.Sprintf("%s (%s) port %d", ev.Alias, ev.Host, ev.Port)
+	}
 	switch ev.To {
 	case status.StateDown:
-		return fmt.Sprintf("🔴 %s (%s) is DOWN\nLast error: %s", ev.Alias, ev.Host, ev.Err)
+		return fmt.Sprintf("🔴 %s is DOWN\nLast error: %s", what, ev.Err)
 	case status.StateUp:
-		return fmt.Sprintf("🟢 %s (%s) is back UP (down for %s)", ev.Alias, ev.Host, ev.Downtime.Round(time.Second))
+		return fmt.Sprintf("🟢 %s is back UP (down for %s)", what, ev.Downtime.Round(time.Second))
 	default:
-		return fmt.Sprintf("%s (%s): state changed from %s to %s", ev.Alias, ev.Host, ev.From, ev.To)
+		return fmt.Sprintf("%s: state changed from %s to %s", what, ev.From, ev.To)
 	}
 }
 
-func statusMessage(targets []pinger.Target, snap map[string]status.Status) string {
+// statusMessage renders the per-server list shown by /status: one
+// merged row per server carrying both independent results (ICMP ping
+// and TCP port), with timestamps in the configured time zone.
+func (n *Notifier) statusMessage() string {
 	var b strings.Builder
 	b.WriteString("Pulse status:")
-	for _, t := range targets {
-		st, ok := snap[t.Alias]
+	ping, port := n.reg.PingSnapshot(), n.reg.PortSnapshot()
+	unknown := status.Status{State: status.StateUnknown}
+	for _, t := range n.targets {
+		pst, ok := ping[t.Alias]
 		if !ok {
-			st = status.Status{State: status.StateUnknown}
+			pst = unknown
 		}
-		switch st.State {
-		case status.StateUp:
-			fmt.Fprintf(&b, "\n🟢 %s (%s): up, last check %s", t.Alias, t.Host, st.LastCheck.Format("15:04:05"))
-		case status.StateDown:
-			fmt.Fprintf(&b, "\n🔴 %s (%s): down since %s — %s", t.Alias, t.Host, st.DownSince.Format("15:04:05"), st.LastErr)
-		default:
-			fmt.Fprintf(&b, "\n⚪ %s (%s): not checked yet", t.Alias, t.Host)
+		qst, ok := port[t.Alias]
+		if !ok {
+			qst = unknown
 		}
+		b.WriteString("\n")
+		b.WriteString(serverLine(t, pst, qst, n.at))
 	}
 	return b.String()
+}
+
+// serverLine renders one merged row of the /status list: the overall
+// state icon followed by both checks' inline results. The icon is red
+// when any check is down, green when everything known is up, and white
+// only while no check has completed yet.
+func serverLine(t probe.Target, ping, port status.Status, at func(time.Time) string) string {
+	if ping.State == status.StateUnknown && port.State == status.StateUnknown {
+		return fmt.Sprintf("⚪ %s (%s): not checked yet", t.Alias, t.Host)
+	}
+
+	icon := "🟢"
+	if ping.State == status.StateDown || port.State == status.StateDown {
+		icon = "🔴"
+	}
+
+	fragments := []string{
+		checkFragment("ping", ping, at),
+		checkFragment(strconv.Itoa(portcheck.Port), port, at),
+	}
+	if ping.State == status.StateUp && port.State == status.StateUp {
+		last := ping.LastCheck
+		if port.LastCheck.Before(last) {
+			last = port.LastCheck
+		}
+		fragments = append(fragments, "last check "+at(last))
+	}
+	return fmt.Sprintf("%s %s (%s): %s", icon, t.Alias, t.Host, strings.Join(fragments, ", "))
+}
+
+// checkFragment renders one check's inline result for a merged row.
+func checkFragment(label string, st status.Status, at func(time.Time) string) string {
+	switch st.State {
+	case status.StateUp:
+		return label + " up"
+	case status.StateDown:
+		return fmt.Sprintf("%s down since %s — %s", label, at(st.DownSince), st.LastErr)
+	default:
+		return label + " not checked yet"
+	}
 }

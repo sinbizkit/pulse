@@ -1,5 +1,6 @@
 // Command pulse is a daemon that pings the configured servers on a set
-// interval and reports their status changes through a Telegram bot.
+// interval, checks their TCP 443 ports, and reports every state change
+// through a Telegram bot.
 package main
 
 import (
@@ -14,6 +15,8 @@ import (
 	"pulse/config"
 	"pulse/notifier"
 	"pulse/pinger"
+	"pulse/portcheck"
+	"pulse/probe"
 	"pulse/status"
 )
 
@@ -40,18 +43,18 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	targets := make([]pinger.Target, 0, len(cfg.Servers))
+	targets := make([]probe.Target, 0, len(cfg.Servers))
 	aliases := make([]string, 0, len(cfg.Servers))
 	for _, s := range cfg.Servers {
-		targets = append(targets, pinger.Target{Alias: s.Alias, Host: s.Host})
+		targets = append(targets, probe.Target{Alias: s.Alias, Host: s.Host})
 		aliases = append(aliases, s.Alias)
 	}
 
 	reg := status.NewRegistry(aliases)
-	events := make(chan pinger.Event, 2*len(targets))
+	events := make(chan probe.Event, 4*len(targets))
 
 	// Fail fast on an invalid bot token before any probing starts.
-	n, err := notifier.New(cfg.Token, cfg.UserIDs, targets, reg, events)
+	n, err := notifier.New(cfg.Token, cfg.UserIDs, targets, reg, events, cfg.Location)
 	if err != nil {
 		return err
 	}
@@ -59,6 +62,9 @@ func run() error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		return pinger.New(targets, cfg.Interval, 0, reg, events).Run(gctx)
+	})
+	g.Go(func() error {
+		return portcheck.New(targets, cfg.Interval, 0, reg, events).Run(gctx)
 	})
 	g.Go(func() error {
 		return n.Run(gctx)

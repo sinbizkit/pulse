@@ -99,6 +99,46 @@ func TestLoadIntervalTooSmall(t *testing.T) {
 	}
 }
 
+func TestLoadTimezone(t *testing.T) {
+	t.Setenv("PULSE_TGBOT_TOKEN", "123:abc")
+	t.Setenv("PULSE_TGBOT_USER_IDS", "10")
+	t.Setenv("PULSE_SERVERS", "dns=1.1.1.1")
+	t.Setenv("PULSE_TZ", "Europe/Moscow")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := cfg.Location.String(), "Europe/Moscow"; got != want {
+		t.Errorf("Location = %v, want %v", got, want)
+	}
+}
+
+func TestLoadTimezoneDefaultAndInvalid(t *testing.T) {
+	t.Setenv("PULSE_TGBOT_TOKEN", "123:abc")
+	t.Setenv("PULSE_TGBOT_USER_IDS", "10")
+	t.Setenv("PULSE_SERVERS", "dns=1.1.1.1")
+
+	// Unset: fall back to the system local zone.
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Location != time.Local {
+		t.Errorf("default Location = %v, want time.Local", cfg.Location)
+	}
+
+	// Invalid zone names are rejected with a specific message.
+	t.Setenv("PULSE_TZ", "Mars/Olympus_Mons")
+	_, err = Load()
+	if err == nil {
+		t.Fatal("expected an error for an invalid time zone")
+	}
+	if !contains(err.Error(), "not a valid IANA time zone") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
 }

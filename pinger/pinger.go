@@ -8,8 +8,8 @@ package pinger
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"sync/atomic"
@@ -19,41 +19,30 @@ import (
 	"golang.org/x/net/ipv4"
 	"golang.org/x/sync/errgroup"
 
+	"pulse/probe"
 	"pulse/status"
 )
 
 // probeData marks Pulse's echo requests so stray replies can be spotted.
 const probeData = "pulse-probe"
 
-// Target is a single server to monitor.
-type Target struct {
-	Alias string
-	Host  string
-}
-
-// Event reports a server state transition.
-type Event struct {
-	Alias    string
-	Host     string
-	From     status.State
-	To       status.State
-	At       time.Time
-	Err      string        // last probe error; set when To is down.
-	Downtime time.Duration // how long the server was down; set when To is up.
-}
+// recycleThreshold is the number of consecutive failed probes after
+// which the ICMP endpoint is recreated to obtain a fresh ICMP
+// identifier (and with it, fresh NAT/conntrack state).
+const recycleThreshold = 2 * probe.FailThreshold
 
 // Pinger runs one probing goroutine per target.
 type Pinger struct {
-	targets  []Target
+	targets  []probe.Target
 	interval time.Duration
 	timeout  time.Duration
 	reg      *status.Registry
-	events   chan<- Event
+	events   chan<- probe.Event
 }
 
 // New creates a Pinger. A timeout of zero or less defaults to half the
 // interval (with a 1s floor).
-func New(targets []Target, interval, timeout time.Duration, reg *status.Registry, events chan<- Event) *Pinger {
+func New(targets []probe.Target, interval, timeout time.Duration, reg *status.Registry, events chan<- probe.Event) *Pinger {
 	if timeout <= 0 {
 		timeout = interval / 2
 		if timeout < time.Second {
@@ -85,25 +74,56 @@ func (p *Pinger) Run(ctx context.Context) error {
 }
 
 // runServer runs the probe loop for a single target.
-func (p *Pinger) runServer(ctx context.Context, t Target, id int) error {
+func (p *Pinger) runServer(ctx context.Context, t probe.Target, id int) error {
 	conn, err := icmp.ListenPacket("udp4", "0.0.0.0")
 	if err != nil {
 		return fmt.Errorf("server %q (%s): open ICMP endpoint: %w", t.Alias, t.Host, err)
 	}
-	defer conn.Close()
+	defer func() { conn.Close() }()
 
-	seq := 0
+	// The sequence counter must be 16-bit: the ICMP echo sequence
+	// field on the wire is uint16, and the kernel echoes it back
+	// verbatim. A wider counter would desync from the replies and
+	// fail every probe after the 65536th (about 23 days at 30s).
+	seq := uint16(0)
+	// Consecutive failed probes on the current endpoint; drives the
+	// endpoint recycling below.
+	misfires := 0
+
 	tick := time.NewTicker(p.interval)
 	defer tick.Stop()
 
-	m := newStateMachine(t.Alias, t.Host)
+	m := probe.NewStateMachine(t.Alias, t.Host, 0)
 
 	for {
 		probeErr := p.probe(conn, id, &seq, t.Host)
-		st, ev := m.result(time.Now(), probeErr)
-		p.reg.Update(t.Alias, st)
+		st, ev := m.Result(time.Now(), probeErr)
+		p.reg.UpdatePing(t.Alias, st)
 		if ev != nil {
 			p.emit(ctx, *ev)
+		}
+
+		if probeErr == nil {
+			misfires = 0
+		} else {
+			misfires++
+			if misfires >= recycleThreshold {
+				// A connectivity blip can wedge the NAT/conntrack state
+				// tied to this endpoint's ICMP identifier: even once the
+				// server is reachable again, replies keep flowing to the
+				// stale mapping. A fresh endpoint gets a new identifier
+				// and a fresh NAT path, which recovers the flow.
+				fresh, err := icmp.ListenPacket("udp4", "0.0.0.0")
+				if err != nil {
+					slog.Warn("failed to reopen ICMP endpoint; keeping the current one",
+						"alias", t.Alias, "host", t.Host, "err", err)
+				} else {
+					conn.Close()
+					conn = fresh
+					slog.Info("recycled ICMP endpoint", "alias", t.Alias, "host", t.Host)
+				}
+				misfires = 0
+			}
 		}
 
 		select {
@@ -114,63 +134,11 @@ func (p *Pinger) runServer(ctx context.Context, t Target, id int) error {
 	}
 }
 
-// failThreshold is the number of consecutive failed probes before a
-// server is declared down.
-const failThreshold = 3
-
-// stateMachine tracks the liveness of one server and decides when a
-// probe outcome changes its state enough to be reported.
-type stateMachine struct {
-	alias, host string
-	state       status.State
-	failures    int
-	downSince   time.Time
-}
-
-func newStateMachine(alias, host string) *stateMachine {
-	return &stateMachine{alias: alias, host: host, state: status.StateUnknown}
-}
-
-// result folds one probe outcome into the state. It returns the status
-// to record and, when the state transitioned, the event to report.
-func (m *stateMachine) result(now time.Time, probeErr error) (status.Status, *Event) {
-	if probeErr == nil {
-		m.failures = 0
-		if m.state == status.StateDown {
-			from := m.state
-			m.state = status.StateUp
-			return status.Status{State: m.state, LastCheck: now}, &Event{
-				Alias: m.alias, Host: m.host,
-				From: from, To: m.state, At: now,
-				Downtime: now.Sub(m.downSince),
-			}
-		}
-		// First successful probe (unknown -> up): no event, the bot's
-		// startup message already lists every server.
-		m.state = status.StateUp
-		return status.Status{State: m.state, LastCheck: now}, nil
-	}
-
-	m.failures++
-	if m.failures >= failThreshold && m.state != status.StateDown {
-		from := m.state
-		m.state = status.StateDown
-		m.downSince = now
-		return status.Status{
-			State: m.state, LastCheck: now,
-			LastErr: probeErr.Error(), DownSince: now,
-		}, &Event{
-			Alias: m.alias, Host: m.host,
-			From: from, To: m.state, At: now,
-			Err: probeErr.Error(),
-		}
-	}
-	return status.Status{State: m.state, LastCheck: now, LastErr: probeErr.Error()}, nil
-}
-
-// probe sends one ICMP echo request to host and waits for the matching
-// reply. It returns nil if the server answered within the timeout.
-func (p *Pinger) probe(conn *icmp.PacketConn, id int, seq *int, host string) error {
+// probe sends one ICMP echo request to host and waits for the reply
+// matching this probe's sequence. Stale replies left over by earlier
+// probes are discarded until the deadline; the probe fails only when
+// the matching reply does not arrive in time.
+func (p *Pinger) probe(conn *icmp.PacketConn, id int, seq *uint16, host string) error {
 	dst, err := net.ResolveIPAddr("ip4", host)
 	if err != nil {
 		return fmt.Errorf("resolve: %w", err)
@@ -180,7 +148,7 @@ func (p *Pinger) probe(conn *icmp.PacketConn, id int, seq *int, host string) err
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
-		Body: &icmp.Echo{ID: id, Seq: *seq, Data: []byte(probeData)},
+		Body: &icmp.Echo{ID: id, Seq: int(*seq), Data: []byte(probeData)},
 	}
 	b, err := msg.Marshal(nil)
 	if err != nil {
@@ -195,29 +163,41 @@ func (p *Pinger) probe(conn *icmp.PacketConn, id int, seq *int, host string) err
 	}
 
 	rb := make([]byte, 1500)
-	n, _, err := conn.ReadFrom(rb)
-	if err != nil {
-		return fmt.Errorf("await reply: %w", err)
+	for {
+		n, _, err := conn.ReadFrom(rb)
+		if err != nil {
+			return fmt.Errorf("await reply: %w", err)
+		}
+		if matchEchoReply(rb[:n], *seq) {
+			return nil
+		}
+		// Not this probe's reply — a stale one left over by an
+		// earlier probe, or an unrelated datagram. Discard it and keep
+		// waiting until the matching reply or the deadline.
 	}
+}
 
-	rm, err := icmp.ParseMessage(ipv4.ICMPTypeEchoReply.Protocol(), rb[:n])
+// matchEchoReply reports whether b is the echo reply for probe seq.
+//
+// On Linux unprivileged ICMP endpoints the kernel rewrites the echo
+// identifier of outgoing requests to the socket's port and
+// demultiplexes the replies back to the socket, so identifier checks
+// are pointless here; the 16-bit sequence number distinguishes this
+// probe's reply from stale ones.
+func matchEchoReply(b []byte, seq uint16) bool {
+	rm, err := icmp.ParseMessage(ipv4.ICMPTypeEchoReply.Protocol(), b)
 	if err != nil {
-		return fmt.Errorf("parse reply: %w", err)
+		return false
 	}
 	if rm.Type != ipv4.ICMPTypeEchoReply {
-		return fmt.Errorf("unexpected ICMP message type %v", rm.Type)
+		return false
 	}
 	echo, ok := rm.Body.(*icmp.Echo)
-	// The kernel demultiplexes unprivileged ICMP sockets, so any echo
-	// reply on this endpoint is ours; the sequence check is a sanity net.
-	if !ok || echo.Seq != *seq {
-		return errors.New("unmatched ICMP echo reply")
-	}
-	return nil
+	return ok && echo.Seq == int(seq)
 }
 
 // emit sends ev to the events channel unless ctx is cancelled first.
-func (p *Pinger) emit(ctx context.Context, ev Event) {
+func (p *Pinger) emit(ctx context.Context, ev probe.Event) {
 	select {
 	case p.events <- ev:
 	case <-ctx.Done():

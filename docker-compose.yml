@@ -1,0 +1,26 @@
+services:
+  pulse:
+    build: .
+    image: pulse
+    restart: unless-stopped
+    environment:
+      # Required settings: compose aborts with the given message when the
+      # variable is missing or empty. Provide them via the host shell or a
+      # .env file next to this file.
+      PULSE_TGBOT_TOKEN: ${PULSE_TGBOT_TOKEN:?PULSE_TGBOT_TOKEN is required}
+      PULSE_TGBOT_USER_IDS: ${PULSE_TGBOT_USER_IDS:?PULSE_TGBOT_USER_IDS is required}
+      PULSE_SERVERS: ${PULSE_SERVERS:?PULSE_SERVERS is required}
+      # Optional: probe interval, 30s default (mirrors the application).
+      PULSE_INTERVAL: ${PULSE_INTERVAL:-30s}
+      # Optional: IANA time zone (e.g. Europe/Moscow) for the
+      # timestamps in bot messages; empty falls back to the container's
+      # local zone (UTC by default).
+      PULSE_TZ: ${PULSE_TZ:-}
+    # Unprivileged ICMP sockets need a ping_group_range that covers the
+    # daemon's group; the sysctl is network-namespaced, so the container
+    # can set it itself without touching host configuration.
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+    # The daemon needs no Linux capabilities at all.
+    cap_drop:
+      - ALL

@@ -8,29 +8,32 @@ import (
 func TestRegistry(t *testing.T) {
 	r := NewRegistry([]string{"foo", "bar"})
 
-	// Pre-filled as unknown.
-	snap := r.Snapshot()
-	if len(snap) != 2 {
-		t.Fatalf("snapshot size = %d, want 2", len(snap))
+	// Both checks of every alias pre-filled as unknown.
+	if s := r.PingSnapshot(); len(s) != 2 || s["foo"].State != StateUnknown {
+		t.Errorf("ping snapshot: %+v", s)
 	}
-	if snap["foo"].State != StateUnknown {
-		t.Errorf("foo state = %v, want unknown", snap["foo"].State)
+	if s := r.PortSnapshot(); len(s) != 2 || s["bar"].State != StateUnknown {
+		t.Errorf("port snapshot: %+v", s)
 	}
 
-	// Update and read back.
+	// The two checks are independent results.
 	now := time.Now()
-	r.Update("foo", Status{State: StateDown, LastCheck: now, LastErr: "timeout", DownSince: now})
+	r.UpdatePing("foo", Status{State: StateDown, LastCheck: now, LastErr: "timeout", DownSince: now})
+	r.UpdatePort("foo", Status{State: StateUp, LastCheck: now})
 
-	snap = r.Snapshot()
-	if got := snap["foo"]; got.State != StateDown || got.LastErr != "timeout" || !got.DownSince.Equal(now) {
-		t.Errorf("foo status = %+v", got)
+	if got := r.PingSnapshot()["foo"]; got.State != StateDown || got.LastErr != "timeout" || !got.DownSince.Equal(now) {
+		t.Errorf("foo ping status = %+v", got)
+	}
+	if got := r.PortSnapshot()["foo"]; got.State != StateUp {
+		t.Errorf("foo port status = %+v, want up", got)
 	}
 
 	// Snapshots are copies: mutating one must not touch the registry.
+	snap := r.PingSnapshot()
 	bar := snap["bar"]
 	bar.State = StateUp
 	snap["bar"] = bar
-	if r.Snapshot()["bar"].State != StateUnknown {
+	if r.PingSnapshot()["bar"].State != StateUnknown {
 		t.Error("snapshot is not an independent copy")
 	}
 }

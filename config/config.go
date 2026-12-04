@@ -11,6 +11,10 @@ import (
 
 	"github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/spf13/viper"
+
+	// The embedded IANA database guarantees that PULSE_TZ validation
+	// and time.Local work in minimal containers that ship no zoneinfo.
+	_ "time/tzdata"
 )
 
 // Server is a single monitoring target: an alias used in notifications
@@ -22,10 +26,11 @@ type Server struct {
 
 // Config is the fully parsed and validated application settings.
 type Config struct {
-	Token    string        // Telegram bot token (PULSE_TGBOT_TOKEN).
-	UserIDs  []int64       // Whitelisted Telegram user IDs (PULSE_TGBOT_USER_IDS).
-	Servers  []Server      // Targets to monitor (PULSE_SERVERS).
-	Interval time.Duration // Probe interval (PULSE_INTERVAL, default 30s).
+	Token    string         // Telegram bot token (PULSE_TGBOT_TOKEN).
+	UserIDs  []int64        // Whitelisted Telegram user IDs (PULSE_TGBOT_USER_IDS).
+	Servers  []Server       // Targets to monitor (PULSE_SERVERS).
+	Interval time.Duration  // Probe interval (PULSE_INTERVAL, default 30s).
+	Location *time.Location // Timestamps' time zone (PULSE_TZ, default: system local).
 }
 
 // Load reads the PULSE_* environment variables, parses them into a
@@ -78,6 +83,21 @@ func Load() (*Config, error) {
 		errs["PULSE_INTERVAL"] = err
 	}
 
+	// PULSE_TZ (optional): IANA time zone for the timestamps in
+	// notifications. Empty means the system local zone (the TZ
+	// environment variable, or UTC when unset).
+	rawTZ := strings.TrimSpace(v.GetString("tz"))
+	if err := validation.Validate(rawTZ, validation.By(validateTimezone)); err != nil {
+		errs["PULSE_TZ"] = err
+	} else if rawTZ == "" {
+		cfg.Location = time.Local
+	} else if loc, err := time.LoadLocation(rawTZ); err != nil {
+		// Unreachable after successful validation; defensive only.
+		errs["PULSE_TZ"] = err
+	} else {
+		cfg.Location = loc
+	}
+
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("invalid settings:\n%v", errs)
 	}
@@ -93,6 +113,19 @@ func validateInterval(value any) error {
 	}
 	if d < time.Second {
 		return errors.New("must be a valid Go duration of at least 1s (e.g. 30s, 1m)")
+	}
+	return nil
+}
+
+// validateTimezone is an ozzo-validation rule that accepts an empty
+// value or any IANA time zone name loadable by time.LoadLocation.
+func validateTimezone(value any) error {
+	name, _ := value.(string)
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	if _, err := time.LoadLocation(strings.TrimSpace(name)); err != nil {
+		return fmt.Errorf("%q is not a valid IANA time zone (e.g. Europe/Moscow)", name)
 	}
 	return nil
 }

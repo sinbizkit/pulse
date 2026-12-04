@@ -1,6 +1,7 @@
-// Package status provides a concurrency-safe registry of per-server
-// probing results, shared between the pinger (writer) and the Telegram
-// bot (reader, for the /status command).
+// Package status provides a concurrency-safe registry holding the
+// two independent results per server — the ICMP ping result and the
+// TCP port result — shared between the probe engines (writers) and
+// the Telegram bot (reader, for the /status command).
 package status
 
 import (
@@ -8,19 +9,19 @@ import (
 	"time"
 )
 
-// State is the liveness state of a monitored server.
+// State is the liveness state of one check of a server.
 type State string
 
 const (
 	// StateUnknown is set before the first probe completes.
 	StateUnknown State = "unknown"
-	// StateUp means the server answered the latest probes.
+	// StateUp means the check answered the latest probes.
 	StateUp State = "up"
-	// StateDown means the server failed enough consecutive probes.
+	// StateDown means the check failed enough consecutive probes.
 	StateDown State = "down"
 )
 
-// Status is the latest known result for a single server.
+// Status is the latest known result for one check of one server.
 type Status struct {
 	State     State
 	LastCheck time.Time
@@ -28,35 +29,57 @@ type Status struct {
 	DownSince time.Time // zero unless State is down
 }
 
-// Registry is a concurrency-safe alias -> Status map.
+// Registry is a concurrency-safe store keyed by alias with two
+// independent slots per server: the ping check and the port check.
 type Registry struct {
-	mu sync.RWMutex
-	m  map[string]Status
+	mu   sync.RWMutex
+	ping map[string]Status
+	port map[string]Status
 }
 
-// NewRegistry pre-fills the registry with StateUnknown entries for the
-// given aliases so /status can list every target from the very start.
+// NewRegistry pre-fills both checks of every alias with StateUnknown
+// so /status can list every target from the very start.
 func NewRegistry(aliases []string) *Registry {
-	r := &Registry{m: make(map[string]Status, len(aliases))}
+	r := &Registry{
+		ping: make(map[string]Status, len(aliases)),
+		port: make(map[string]Status, len(aliases)),
+	}
 	for _, a := range aliases {
-		r.m[a] = Status{State: StateUnknown}
+		r.ping[a] = Status{State: StateUnknown}
+		r.port[a] = Status{State: StateUnknown}
 	}
 	return r
 }
 
-// Update records the latest probe result for alias.
-func (r *Registry) Update(alias string, s Status) {
+// UpdatePing records the latest ICMP ping result for alias.
+func (r *Registry) UpdatePing(alias string, s Status) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.m[alias] = s
+	r.ping[alias] = s
 }
 
-// Snapshot returns a copy of all statuses keyed by alias.
-func (r *Registry) Snapshot() map[string]Status {
+// UpdatePort records the latest TCP port result for alias.
+func (r *Registry) UpdatePort(alias string, s Status) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.port[alias] = s
+}
+
+// PingSnapshot returns a copy of all ping results keyed by alias.
+func (r *Registry) PingSnapshot() map[string]Status {
+	return r.snapshot(r.ping)
+}
+
+// PortSnapshot returns a copy of all port results keyed by alias.
+func (r *Registry) PortSnapshot() map[string]Status {
+	return r.snapshot(r.port)
+}
+
+func (r *Registry) snapshot(m map[string]Status) map[string]Status {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]Status, len(r.m))
-	for k, v := range r.m {
+	out := make(map[string]Status, len(m))
+	for k, v := range m {
 		out[k] = v
 	}
 	return out

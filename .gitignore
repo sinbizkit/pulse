@@ -4,3 +4,6 @@
 # Test artifacts
 *.test
 *.out
+
+# Dirty little secrets
+.envrc.local
